@@ -1,0 +1,18 @@
+ai:
+    agent:
+        readme_agent:
+            model: 'gemini-3-flash-preview'
+
+        commit_agent:
+            model: 'gemini-3-flash-preview'
+
+        pr_description_agent:
+            model: 'gemini-3-flash-preview'
+
+        code_fixer_agent:
+            model: 'gemini-3-flash-preview'
+            tools: false
+
+        code_fixer_agent_pro:
+            model: 'gemini-3.1-pro-preview'
+            tools: false

@@ -1,0 +1,64 @@
+services:
+    _defaults:
+        autowire: true
+        autoconfigure: true
+
+    App\:
+        resource: '../src/'
+        exclude:
+            - '../src/DependencyInjection/'
+            - '../src/Entity/'
+            - '../src/Kernel.php'
+
+    App\Agent\ReadmeAgent:
+        arguments:
+            $readmeAgent: '@ai.agent.readme_agent'
+            $projectDir: '%kernel.project_dir%'
+
+    App\Agent\CommitAgent:
+        arguments:
+            $commitAgent: '@ai.agent.commit_agent'
+            $projectDir: '%kernel.project_dir%'
+
+    App\Agent\PrDescriptionAgent:
+        arguments:
+            $prDescriptionAgent: '@ai.agent.pr_description_agent'
+            $projectDir: '%kernel.project_dir%'
+
+    app.fix_memory.phpstan:
+        class: App\Support\FixMemory
+        arguments:
+            - '%kernel.project_dir%/var/fix-memory/phpstan'
+
+    app.fix_memory.phpunit:
+        class: App\Support\FixMemory
+        arguments:
+            - '%kernel.project_dir%/var/fix-memory/phpunit'
+
+    app.fix_memory.phpcs:
+        class: App\Support\FixMemory
+        arguments:
+            - '%kernel.project_dir%/var/fix-memory/phpcs'
+
+    App\Agent\CodeFixerAgent:
+        arguments:
+            $codeFixerAgent: '@ai.agent.code_fixer_agent'
+            $codeFixerAgentPro: '@ai.agent.code_fixer_agent_pro'
+            $projectDir: '%kernel.project_dir%'
+
+    App\Support\TargetVersions:
+        arguments:
+            $projectDir: '%kernel.project_dir%'
+
+    app.main_logs_handler.factory:
+        class: App\Roadrunner\LogsHandlerFactory
+        arguments:
+            $appRuntime: '%env(default::APP_RUNTIME)%'
+
+    app.main_logs_handler:
+        class: Monolog\Handler\AbstractProcessingHandler
+        factory: ['@app.main_logs_handler.factory', 'createHandler']
+        calls:
+            - ['setFormatter', ['@monolog.formatter.json']]
+
+    App\GitHub\GitHubClient: '@App\GitHub\HttpGitHubClient'

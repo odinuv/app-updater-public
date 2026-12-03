@@ -1,0 +1,210 @@
+# Upgrades one walzwerk-topic target repo per run and opens a labelled PR for it.
+#
+# Console/summary carry only statuses, JSON outcomes and URLs; target logs go to the upgrade-logs
+# artifact or the private PR. No `set -x`, no clone URLs.
+name: upgrade
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'owner/repo or owner/repo:libs/name (optional; overrides selection)'
+        required: false
+      base_ref:
+        description: 'Commit or branch to start from instead of the open-PR chain tip / default branch (testing; the PR still targets the default branch)'
+        required: false
+      dry_run:
+        description: 'Write the PR body to the logs instead of pushing and opening a PR'
+        type: boolean
+        default: false
+  # schedule:
+  #   - cron: '0 13 * * 5'   # Friday afternoon (UTC)
+
+# Runs share fix-memory and history: never overlap.
+concurrency:
+  group: upgrade
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  upgrade:
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 350
+    defaults:
+      run:
+        # pipefail: failure not hidden behind `| tee`.
+        shell: bash
+    # Secrets/token are per step: Render and Upgrade run target code and must see neither PAT nor key.
+    env:
+      TARGET_ORG: ${{ vars.TARGET_ORG || 'keboola' }}
+      # A re-run must not reuse the first attempt's branch and log dir.
+      RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      LOG_DIR: ${{ github.workspace }}/var/upgrade-logs/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress
+
+      # A failed restore skips every state upload below, so an API error cannot wipe state.
+      - name: Restore state
+        id: restore
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bin/ci/restore-state.sh upgrade.yml var/restore
+          mkdir -p var/fix-memory
+          if [ -d var/restore/fix-memory ]; then cp -R var/restore/fix-memory/. var/fix-memory/; fi
+          cp var/restore/run-history/run-history.json var/run-history.json 2>/dev/null || true
+
+      - name: Select target
+        id: select
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+          UPDATER_GH_TOKEN: ${{ secrets.GH_TOKEN_TARGETS }}
+        run: |
+          args=(--run-id="$RUN_ID")
+          if [ -n "$INPUT_TARGET" ]; then args+=(--target="$INPUT_TARGET"); fi
+          php bin/console app:select-target "${args[@]}" > selection.json
+          echo "json=$(jq -c . selection.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Check out target
+        id: checkout
+        env:
+          SEL: ${{ steps.select.outputs.json }}
+          BASE_REF: ${{ inputs.base_ref }}
+          UPDATER_GH_TOKEN: ${{ secrets.GH_TOKEN_TARGETS }}
+        run: |
+          mkdir -p "$LOG_DIR" work
+          repo=$(jq -r .repo <<<"$SEL"); base=$(jq -r .baseBranch <<<"$SEL"); branch=$(jq -r .branch <<<"$SEL")
+          # One-off header: the PAT never lands in .git/config.
+          basic="$(printf 'x-access-token:%s' "$UPDATER_GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$basic"
+          auth="AUTHORIZATION: basic $basic"
+          git -c http.https://github.com/.extraheader="$auth" clone --quiet "https://github.com/${repo}.git" work/target
+          # base_ref only moves the starting point; open-pr still diffs against and targets $base.
+          # Trimmed: it's hand-typed in the dispatch form.
+          BASE_REF="$(printf '%s' "$BASE_REF" | tr -d '[:space:]')"
+          git -C work/target checkout --quiet "${BASE_REF:-$base}"
+          git -C work/target checkout --quiet -b "$branch"
+          GH_TOKEN="$UPDATER_GH_TOKEN" gh api user --jq '"\(.login)\n\(.id)"' > who.txt
+          git -C work/target config user.name "$(sed -n 1p who.txt)"
+          git -C work/target config user.email "$(sed -n 2p who.txt)+$(sed -n 1p who.txt)@users.noreply.github.com"
+          git -c http.https://github.com/.extraheader="$auth" clone --quiet --depth 1 "https://github.com/keboola/symfony-skeleton.git" work/skeleton
+          echo "unit_dir=work/target/$(jq -r .unitPath <<<"$SEL")" >> "$GITHUB_OUTPUT"
+
+      - name: Render target env
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.TERRAFORM_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TERRAFORM_AWS_SECRET_ACCESS_KEY }}
+          ALL_SECRETS_JSON: ${{ toJSON(secrets) }}
+          SEL: ${{ steps.select.outputs.json }}
+          UNIT_DIR: ${{ steps.checkout.outputs.unit_dir }}
+        run: bin/ci/render-env.sh "$UNIT_DIR" "$(jq -r .slug <<<"$SEL")" > "$LOG_DIR/render-env.log" 2>&1
+
+      # Private images in the target's compose stack (REGISTRY_<UNIT>__URL/USERNAME/PASSWORD).
+      - name: Registry login
+        env:
+          ALL_SECRETS_JSON: ${{ toJSON(secrets) }}
+          SEL: ${{ steps.select.outputs.json }}
+          REGISTRY_LOGIN_RECORD: ${{ runner.temp }}/registry-url
+        run: bin/ci/registry-login.sh "$(jq -r .slug <<<"$SEL")"
+
+      - name: Upgrade
+        continue-on-error: true
+        timeout-minutes: 320
+        env:
+          UNIT_DIR: ${{ steps.checkout.outputs.unit_dir }}
+          TARGET_PHP_VERSION: ${{ vars.TARGET_PHP_VERSION }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          args=(--no-ansi --path="$GITHUB_WORKSPACE/$UNIT_DIR" --skeleton-path="$GITHUB_WORKSPACE/work/skeleton" --run-id="$RUN_ID")
+          if [ -n "$TARGET_PHP_VERSION" ]; then args+=(--target-php-version="$TARGET_PHP_VERSION"); fi
+          php bin/console app:upgrade "${args[@]}" > "$LOG_DIR/console.log" 2>&1 || true
+          jq -r '.checkpoints[] | "\(.step)\t\(.status)"' "$LOG_DIR/state.json" 2>/dev/null || echo "no state.json"
+
+      - name: Open PR
+        if: always() && steps.select.outcome == 'success'
+        env:
+          SEL: ${{ steps.select.outputs.json }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UPDATER_SHA: ${{ github.sha }}
+          UPDATER_GH_TOKEN: ${{ secrets.GH_TOKEN_TARGETS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          basic="$(printf 'x-access-token:%s' "$UPDATER_GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          args=(--log-dir="$LOG_DIR" --checkout=work/target
+            --repo="$(jq -r .repo <<<"$SEL")" --slug="$(jq -r .slug <<<"$SEL")" --unit-path="$(jq -r .unitPath <<<"$SEL")"
+            --base-branch="$(jq -r .baseBranch <<<"$SEL")" --branch="$(jq -r .branch <<<"$SEL")"
+            --run-url="$RUN_URL" --updater-sha="$UPDATER_SHA")
+          parent="$(jq -r '.parentPr // empty' <<<"$SEL")"
+          if [ -n "$parent" ]; then args+=(--parent-pr="$parent"); fi
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          php bin/console app:open-pr "${args[@]}" | tee "$LOG_DIR/open-pr.json"
+
+      # The marker keeps an empty fix-memory uploadable: restore keys on this artifact, so a missing
+      # one would also drop run-history on the next run.
+      - name: Prepare fix-memory
+        if: always() && steps.restore.outcome == 'success'
+        run: mkdir -p var/fix-memory && touch var/fix-memory/.keep
+
+      # Only if restore succeeded, else empty state replaces it.
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.restore.outcome == 'success'
+        with:
+          name: fix-memory
+          path: var/fix-memory/
+          include-hidden-files: true
+          retention-days: 90
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: upgrade-logs
+          path: var/upgrade-logs/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.restore.outcome == 'success'
+        with:
+          name: run-history
+          path: var/run-history.json
+          retention-days: 90
+          if-no-files-found: ignore
+
+      # Public page: names, statuses, numbers and the PR link only (see RunSummary).
+      - name: Summary
+        if: always()
+        continue-on-error: true
+        env:
+          SEL: ${{ steps.select.outputs.json }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=(--selection="$SEL" --log-dir="$LOG_DIR" --open-pr="$LOG_DIR/open-pr.json")
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          php bin/console app:run-summary "${args[@]}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Registry logout
+        if: always()
+        run: if [ -f "$RUNNER_TEMP/registry-url" ]; then docker logout "$(cat "$RUNNER_TEMP/registry-url")"; fi

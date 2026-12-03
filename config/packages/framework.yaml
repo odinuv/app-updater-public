@@ -1,0 +1,29 @@
+# see https://symfony.com/doc/current/reference/configuration/framework.html
+framework:
+    http_client:
+        default_options:
+            # Two concerns drive this value:
+            #  1. Gemini 2.5-pro can take 60+ seconds on large contexts.
+            #  2. RetryableHttpClient holds the connection open during retry delays, so the
+            #     idle timeout must exceed the largest Retry-After the API ever sends (300 s).
+            #     400 s gives a comfortable margin above both.
+            timeout: 400
+            retry_failed:
+                # RateLimitRetryStrategy handles both 429 (respecting Retry-After) and
+                # transport/5xx errors. max_retries covers persistent rate-limiting windows.
+                retry_strategy: App\Http\RateLimitRetryStrategy
+                max_retries: 8
+
+    secret: '%env(APP_SECRET)%'
+    #csrf_protection: true
+    http_method_override: false
+    trusted_proxies: '127.0.0.1,REMOTE_ADDR'
+
+    #esi: true
+    #fragments: true
+    php_errors:
+        log: true
+
+when@test:
+    framework:
+        test: true

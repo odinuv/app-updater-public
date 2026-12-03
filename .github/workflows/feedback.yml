@@ -1,0 +1,434 @@
+# Turns human review comments on automated-update PRs into general app-updater improvements.
+# - PUBLIC repo, private targets: console/summary carry only counts, URLs and a guarded note; no `set -x`.
+# - Review comments are untrusted input to a code-editing agent: `session` holds ANTHROPIC_API_KEY and
+#   sudo (its output is untrusted); `publish` runs on a fresh runner, php from `trusted`, patch applied
+#   as data to `work`. Follow-up: sandbox the session's Bash.
+name: feedback
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_url:
+        description: 'Target PR URL to process (optional; ignores the feedback-processed label)'
+        required: false
+  # schedule:
+  #   - cron: '0 6 * * *'
+
+# One session at a time: PRs share a target branch.
+concurrency:
+  group: feedback
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # pipefail: failures are not hidden behind `| tee`.
+    shell: bash
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      bundles: ${{ steps.collect.outputs.bundles }}
+    env:
+      TARGET_ORG: ${{ vars.TARGET_ORG || 'keboola' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress
+
+      - name: Collect
+        id: collect
+        env:
+          INPUT_PR_URL: ${{ inputs.pr_url }}
+          UPDATER_GH_TOKEN: ${{ secrets.GH_TOKEN_TARGETS }}
+        run: |
+          args=()
+          if [ -n "$INPUT_PR_URL" ]; then args+=(--pr="$INPUT_PR_URL"); fi
+          php bin/console app:feedback-collect "${args[@]}" > "$RUNNER_TEMP/collect.json"
+          echo "bundles=$(jq -c .bundles "$RUNNER_TEMP/collect.json")" >> "$GITHUB_OUTPUT"
+          # Counts only: bundle ids name targets.
+          jq -c '{bundles: (.bundles | length), labelledOnly, skipped, deferred}' "$RUNNER_TEMP/collect.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt bundles
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+        run: |
+          mkdir -p var/feedback var/out
+          bin/ci/artifact.sh encrypt var/feedback var/out/feedback-bundles.enc
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: feedback-bundles
+          path: var/out/feedback-bundles.enc
+          overwrite: true
+          retention-days: 7
+
+  session:
+    needs: collect
+    if: needs.collect.outputs.bundles != '' && needs.collect.outputs.bundles != '[]'
+    # Index, not bundle id (names a target repo).
+    name: session ${{ strategy.job-index }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        bundle: ${{ fromJSON(needs.collect.outputs.bundles) }}
+    env:
+      APP_ENV: dev
+      DISABLE_AUTOUPDATER: '1'
+      # Keeps ANTHROPIC_API_KEY out of session commands.
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
+      # Allow is path-scoped: a bare `Read`/`Edit`/`Write` approves that tool anywhere; deny wins.
+      CLAUDE_ALLOWED_TOOLS: |
+        Read(./**)
+        Edit(./**)
+        Bash(composer:*)
+        Bash(git diff:*)
+        Bash(git status:*)
+      CLAUDE_DENIED_TOOLS: |
+        Edit(./.git/**)
+        Edit(./.github/**)
+        Edit(./.claude/**)
+        Edit(./bin/**)
+        Edit(./vendor/**)
+        Edit(./composer.json)
+        Edit(./composer.lock)
+        Edit(./.gitattributes)
+        Edit(./.gitmodules)
+        Edit(./.env*)
+        Edit(./src/Pipeline/StepRegistry.php)
+        Bash(composer exec:*)
+        Bash(composer run:*)
+        Bash(composer run-script:*)
+        Bash(composer config:*)
+        Bash(composer global:*)
+        Bash(composer require:*)
+        Bash(composer remove:*)
+        Bash(composer update:*)
+        Bash(composer install:*)
+        Bash(composer create-project:*)
+        Bash(composer self-update:*)
+        Bash(git diff *--output*)
+        Bash(git diff *--no-index*)
+        Bash(git diff *--ext-diff*)
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer
+
+      - name: Install dependencies
+        run: |
+          composer install --no-interaction --no-progress
+          # Pinned: the flags below were verified on it.
+          npm install -g @anthropic-ai/claude-code@2.1.289
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: feedback-bundles
+          path: ${{ runner.temp }}/in
+
+      # Only step with ARTIFACT_KEY: wraps this run's result key under it before any session code.
+      - name: Prepare bundle
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          BUNDLE_ID: ${{ matrix.bundle }}
+        run: |
+          [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9._-]+$ && "$BUNDLE_ID" != *..* ]] || { echo "Invalid bundle id." >&2; exit 1; }
+          tmp="${RUNNER_TEMP:?}"
+          bin/ci/artifact.sh decrypt "$tmp/in/feedback-bundles.enc" "$tmp/all"
+          test -f "$tmp/all/$BUNDLE_ID/meta.json"
+          # Only this bundle, outside the workspace: readable, not editable.
+          mkdir -p "$tmp/bundle"
+          mv "$tmp/all/$BUNDLE_ID" "$tmp/bundle/"
+          rm -rf "$tmp/all" "$tmp/in"
+          key="$(openssl rand -hex 32)"
+          echo "::add-mask::$key"
+          mkdir -p "$tmp/keywrap" "$tmp/upload"
+          printf '%s' "$key" > "$tmp/keywrap/key"
+          printf '%s\n' "$BUNDLE_ID" > "$tmp/keywrap/bundle-id"
+          bin/ci/artifact.sh encrypt "$tmp/keywrap" "$tmp/upload/result-key.enc"
+          rm -rf "$tmp/keywrap"
+          printf '%s' "$key" > "$tmp/result.key"
+
+      - name: Record base
+        id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Session
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          bundle="$(find "${RUNNER_TEMP:?}/bundle" -mindepth 1 -maxdepth 1 -type d)"
+          mapfile -t allowed < <(sed '/^$/d' <<<"$CLAUDE_ALLOWED_TOOLS")
+          mapfile -t denied < <(sed '/^$/d' <<<"$CLAUDE_DENIED_TOOLS")
+          allowed+=("Read(/${bundle}/**)")
+          denied+=("Edit(/${RUNNER_TEMP}/**)")
+          mkdir -p var/feedback
+          prompt="$(cat instructions/feedback-session.md)"$'\n\n'"Bundle directory: $bundle"
+          # Prompt first (list flags eat later args); output to the log only.
+          claude -p "$prompt" \
+            --permission-mode dontAsk --strict-mcp-config --tools "Read,Grep,Glob,Edit,Write,Bash" \
+            --max-turns 60 --add-dir "$bundle" \
+            --allowedTools "${allowed[@]}" --disallowedTools "${denied[@]}" \
+            < /dev/null > var/feedback/session.log 2>&1 || true
+          echo "session finished"
+
+      # No secret: `composer ci` runs session code; publish re-runs the guard.
+      - name: Check
+        id: check
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+        run: |
+          bundle="$(find "${RUNNER_TEMP:?}/bundle" -mindepth 1 -maxdepth 1 -type d)"
+          rm -f var/feedback/guard.json var/feedback/ci.log
+          if php bin/console app:feedback-check --bundle="$bundle" --base="$BASE" > /dev/null 2>&1 \
+            && composer ci > var/feedback/ci.log 2>&1; then
+            echo "ok=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      - name: Retry session
+        if: steps.check.outputs.ok == 'false'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          bundle="$(find "${RUNNER_TEMP:?}/bundle" -mindepth 1 -maxdepth 1 -type d)"
+          mapfile -t allowed < <(sed '/^$/d' <<<"$CLAUDE_ALLOWED_TOOLS")
+          mapfile -t denied < <(sed '/^$/d' <<<"$CLAUDE_DENIED_TOOLS")
+          allowed+=("Read(/${bundle}/**)")
+          denied+=("Edit(/${RUNNER_TEMP}/**)")
+          guard="$(cat var/feedback/guard.json 2>/dev/null || echo 'the guard did not produce a report')"
+          if [ -f var/feedback/ci.log ]; then ci="$(tail -n 80 var/feedback/ci.log)"; else ci='composer ci did not run because the guard failed'; fi
+          retry="The checks failed. Guard report (JSON): ${guard}
+          Last 80 lines of composer ci:
+          ${ci}
+          Fix the problems: remove every forbidden term and every change to a forbidden path, keep the change general, do not name any target, make composer ci pass, and rewrite var/feedback/out.json. Do not commit."
+          claude -p --continue "$retry" \
+            --permission-mode dontAsk --strict-mcp-config --tools "Read,Grep,Glob,Edit,Write,Bash" \
+            --max-turns 30 --add-dir "$bundle" \
+            --allowedTools "${allowed[@]}" --disallowedTools "${denied[@]}" \
+            < /dev/null >> var/feedback/session.log 2>&1 || true
+          echo "retry finished"
+
+      - name: Re-check
+        id: recheck
+        if: steps.check.outputs.ok == 'false'
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+        run: |
+          bundle="$(find "${RUNNER_TEMP:?}/bundle" -mindepth 1 -maxdepth 1 -type d)"
+          rm -f var/feedback/guard.json var/feedback/ci.log
+          if php bin/console app:feedback-check --bundle="$bundle" --base="$BASE" > /dev/null 2>&1 \
+            && composer ci > var/feedback/ci.log 2>&1; then
+            echo "ok=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      # Always produced; new files intent-to-add, no renames (publish refuses them).
+      - name: Package result
+        if: always()
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+          OK: ${{ steps.check.outputs.ok == 'true' || steps.recheck.outputs.ok == 'true' }}
+        run: |
+          tmp="${RUNNER_TEMP:?}"
+          if [ ! -f "$tmp/result.key" ]; then echo "no result key; nothing to package"; exit 0; fi
+          out="$tmp/result"
+          mkdir -p "$out"
+          if [ -n "$BASE" ]; then
+            git ls-files --others --exclude-standard -z -- . ':!var' | xargs -0 -r git add -N --
+            git -c core.hooksPath=/dev/null -c diff.external= diff --binary --no-renames --no-ext-diff --no-textconv \
+              "$BASE" -- . ':!var' > "$out/changes.patch"
+          fi
+          for f in out.json guard.json session.log ci.log; do
+            if [ -f "var/feedback/$f" ]; then cp "var/feedback/$f" "$out/"; fi
+          done
+          echo "$OK" > "$out/check-ok"
+          # Per-run result key, not ARTIFACT_KEY.
+          ARTIFACT_KEY="$(cat "$tmp/result.key")" bin/ci/artifact.sh encrypt "$out" "$tmp/upload/result.enc"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: feedback-result-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/upload/
+          overwrite: true
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Fresh runner: `trusted` runs all php/bin/ci, `work` gets the patch as data. Only job besides collect with the token.
+  publish:
+    needs: [collect, session]
+    if: ${{ !cancelled() && needs.collect.result == 'success' && needs.collect.outputs.bundles != '' && needs.collect.outputs.bundles != '[]' }}
+    name: publish ${{ strategy.job-index }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        bundle: ${{ fromJSON(needs.collect.outputs.bundles) }}
+    env:
+      APP_ENV: dev
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: trusted
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          path: work
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer
+
+      - name: Install dependencies
+        working-directory: trusted
+        run: composer install --no-interaction --no-progress
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: feedback-bundles
+          path: ${{ runner.temp }}/in
+
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: feedback-result-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/result-in
+
+      - name: Decrypt
+        id: decrypt
+        env:
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          BUNDLE_ID: ${{ matrix.bundle }}
+        run: |
+          [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9._-]+$ && "$BUNDLE_ID" != *..* ]] || { echo "Invalid bundle id." >&2; exit 1; }
+          tmp="${RUNNER_TEMP:?}"
+          trusted/bin/ci/artifact.sh decrypt "$tmp/in/feedback-bundles.enc" "$tmp/all"
+          test -f "$tmp/all/$BUNDLE_ID/meta.json"
+          mkdir -p "$tmp/bundle"
+          mv "$tmp/all/$BUNDLE_ID" "$tmp/bundle/"
+          rm -rf "$tmp/all" "$tmp/in"
+          if [ -f "$tmp/result-in/result-key.enc" ] && [ -f "$tmp/result-in/result.enc" ]; then
+            trusted/bin/ci/artifact.sh decrypt "$tmp/result-in/result-key.enc" "$tmp/keywrap"
+            # Both tars are forgeable: regular files and dirs only.
+            if [ -n "$(find "$tmp/keywrap" ! -type f ! -type d -print -quit)" ]; then
+              echo "The session result key holds a non-regular file." >&2
+              exit 1
+            fi
+            # Id wrapped before the session ran; mismatch fails closed.
+            if [ "$(cat "$tmp/keywrap/bundle-id" 2>/dev/null)" != "$BUNDLE_ID" ]; then
+              echo "The session result does not belong to this bundle." >&2
+              exit 1
+            fi
+            ARTIFACT_KEY="$(cat "$tmp/keywrap/key")" trusted/bin/ci/artifact.sh decrypt "$tmp/result-in/result.enc" "$tmp/result"
+            if [ -n "$(find "$tmp/result" ! -type f ! -type d -print -quit)" ]; then
+              echo "The session result holds a non-regular file." >&2
+              exit 1
+            fi
+            rm -rf "$tmp/keywrap"
+            echo "has_result=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "has_result=false" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      # No secrets: applies the patch, re-runs the guard with trusted code, scans for keys.
+      - name: Verify
+        id: verify
+        if: steps.decrypt.outputs.has_result == 'true'
+        run: |
+          tmp="${RUNNER_TEMP:?}"; res="$tmp/result"; work="$GITHUB_WORKSPACE/work"
+          bundle="$(find "$tmp/bundle" -mindepth 1 -maxdepth 1 -type d)"
+          ok="$(cat "$res/check-ok" 2>/dev/null || true)"
+          applied=true
+          if [ "$ok" = "true" ]; then
+            trusted/bin/ci/feedback-apply.sh "$work" "$res/changes.patch" > /dev/null || applied=false
+          fi
+          guard=false
+          if [ "$applied" = "true" ] && php trusted/bin/console app:feedback-check --bundle="$bundle" \
+              --base="$(git -C "$work" rev-parse HEAD)" --workdir="$work" --result="$res/out.json" > /dev/null 2>&1; then
+            guard=true
+          fi
+          # To a file: `grep -q` on a pipe would SIGPIPE the writers.
+          {
+            git -C "$work" diff HEAD --text --no-ext-diff --no-textconv
+            (cd "$work" && git ls-files --others --exclude-standard -z | xargs -0 -r cat --)
+            cat "$res/out.json" 2>/dev/null || true
+          } > "$tmp/scan.txt"
+          secret=false
+          if grep -Eq 'sk-ant-[A-Za-z0-9_-]{8,}' "$tmp/scan.txt"; then secret=true; fi
+          rm -f "$tmp/scan.txt"
+          if [ "$ok" = "true" ] && [ "$applied" = "true" ] && [ "$guard" = "true" ] && [ "$secret" = "false" ]; then
+            echo "publish=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" | tee -a "$GITHUB_OUTPUT"
+          fi
+          # Passed this job's guard, so it may be shown.
+          if [ "$guard" = "true" ] && [ "$secret" = "false" ]; then
+            fixer="$(jq -r '.newFixerNeeded | strings' "$res/out.json" 2>/dev/null | head -c 2000 || true)"
+            if [ -n "$fixer" ]; then
+              printf '\nNew fixer suggested: %s\n' "$fixer" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+      - name: Open PR
+        id: open_pr
+        if: steps.verify.outputs.publish == 'true'
+        env:
+          BASE_REF: ${{ github.ref_name }}
+          RUN_SUFFIX: ${{ github.run_id }}-${{ github.run_attempt }}
+          UPDATER_GH_TOKEN: ${{ secrets.GH_TOKEN_SELF }}
+        run: |
+          tmp="${RUNNER_TEMP:?}"; res="$tmp/result"; work="$GITHUB_WORKSPACE/work"
+          bundle="$(find "$tmp/bundle" -mindepth 1 -maxdepth 1 -type d)"
+          git -C "$work" remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          # Outside the checkout, or open-pr would commit it.
+          GH_TOKEN="$UPDATER_GH_TOKEN" gh api user --jq '"\(.login)\n\(.id)"' > "$tmp/who.txt"
+          git -C "$work" config user.name "$(sed -n 1p "$tmp/who.txt")"
+          git -C "$work" config user.email "$(sed -n 2p "$tmp/who.txt")+$(sed -n 1p "$tmp/who.txt")@users.noreply.github.com"
+          # One-off header: no credentials in .git/config.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          basic="$(printf 'x-access-token:%s' "$UPDATER_GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          php trusted/bin/console app:feedback-open-pr --bundle="$bundle" --workdir="$work" \
+            --result="$res/out.json" --guard="$res/guard.json" \
+            --base="$BASE_REF" --repo="$GITHUB_REPOSITORY" --branch-suffix="$RUN_SUFFIX" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Labels whatever the outcome so a broken case does not burn budget; not on infra failure,
+      # cancellation or failed Open PR. Remove the label to re-process.
+      - name: Label source PR
+        if: ${{ !cancelled() && steps.decrypt.outputs.has_result == 'true' && steps.open_pr.outcome != 'failure' }}
+        env:
+          OK: ${{ steps.verify.outputs.publish == 'true' }}
+          UPDATER_GH_TOKEN: ${{ secrets.GH_TOKEN_TARGETS }}
+        run: |
+          bundle="$(find "${RUNNER_TEMP:?}/bundle" -mindepth 1 -maxdepth 1 -type d)"
+          echo "$(jq -r .html_url "$bundle/meta.json"): checks ok=$OK" | tee -a "$GITHUB_STEP_SUMMARY"
+          php trusted/bin/console app:feedback-open-pr --bundle="$bundle" --label-only

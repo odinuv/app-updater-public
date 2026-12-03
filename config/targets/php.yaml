@@ -1,0 +1,74 @@
+# Target package constraints and composer scripts for the PHP upgrade pipeline.
+#
+# Promoted out of the skeleton checkout so version edits can be made, reviewed and
+# tested inside app-updater itself rather than requiring a sibling clone. The skeleton
+# (provided at runtime via --skeleton-path) is still consulted for files that genuinely
+# need to be merged into the target repo (Dockerfile content, phpstan.neon.dist starter
+# ignore rules, phpunit.xml.dist template) — see RoadrunnerStep / PhpstanStep::syncNeonConfig
+# / PhpUnitStep::replacePhpunitXmlFromSkeleton.
+#
+# Format & monotonicity rules for the constraints below: ConstraintPolicy::enforce()
+# (see src/Support/ConstraintPolicy.php) — accepted forms are "^X.Y[.Z]", "~X.Y[.Z]",
+# or exact pin "X.Y.Z". Bare "X.Y" and wildcard "X.Y.*" are rejected.
+
+coding_standard:
+    package: keboola/coding-standard
+    constraint: '^16.0'
+    scripts:
+        phpcs: 'phpcs --extensions=php src tests'
+        phpcbf: 'phpcbf --extensions=php src tests'
+
+phpstan:
+    # PhpstanStep updates these constraints on packages the target already has, and
+    # adds the ones listed under always_required if they're missing. Optional packages
+    # (phpstan-doctrine when doctrine is present, phpstan-strict-rules / phpstan-webmozart-assert
+    # when already in require-dev) are version-bumped if present but never added implicitly.
+    # Every extension a target may carry must be listed: one left on its 1.x constraint requires
+    # phpstan ^1 and makes the update unresolvable against phpstan ^2.1.
+    packages:
+        phpstan/phpstan: '^2.1'
+        phpstan/phpstan-phpunit: '^2.0'
+        phpstan/phpstan-symfony: '^2.0'
+        phpstan/phpstan-doctrine: '^2.0'
+        phpstan/phpstan-strict-rules: '^2.0'
+        phpstan/phpstan-webmozart-assert: '^2.0'
+    always_required:
+        - phpstan/phpstan-phpunit
+        - phpstan/phpstan-symfony
+    scripts:
+        # Used when the repo ships per-environment configs (phpstan-dev.neon / phpstan-prod.neon
+        # that include phpstan.neon.dist) — the Keboola application convention.
+        phpstan: 'phpstan analyse --no-progress -c phpstan-${APP_ENV}.neon'
+        # Used when the repo has no per-environment configs (typical for libraries): phpstan
+        # auto-discovers phpstan.neon.dist, so no -c flag is needed.
+        phpstan_no_env: 'phpstan analyse --no-progress'
+
+symfony:
+    # SymfonyStep raises a 1.x-only symfony/flex to this when targeting Symfony 7+:
+    # symfony/http-kernel 7.4 conflicts with symfony/flex <2.10, and composer then quietly keeps
+    # the whole line on 6.4.
+    flex: '^2.10'
+
+php_extensions:
+    # The extension layout a RoadRunner Dockerfile is normalised to (PhpExtensionsDockerfile): one
+    # pinned installer COPY, `install-php-extensions <base> <repo-specific>` in the base stage's apt
+    # layer, `RUN install-php-extensions xdebug` in dev, `RUN docker-php-ext-enable opcache` in app.
+    # The installer is pinned: an untagged COPY floats on `latest`.
+    installer_version: '2.13.2'
+    base:
+        - '@composer'
+        - pcntl
+        - pdo_mysql
+        - sockets
+
+roadrunner_v3:
+    # What RoadrunnerV3Step requires in place of runtime/roadrunner-symfony-nyholm, whose
+    # `spiral/roadrunner-http: ^2.0 || ^3.0` keeps an app off RoadRunner v3 (php-runtime/runtime#196).
+    # symfony/psr-http-message-bridge is added too, on the app's own symfony/http-kernel line.
+    # roadrunner/goridge is required directly: the copied LogsHandlerFactory builds its RPC client.
+    packages:
+        nyholm/psr7: '^1.8'
+        roadrunner-php/app-logger: '^1.3'
+        roadrunner/goridge: '^4.6'
+        roadrunner/worker: '^3.8'
+        spiral/roadrunner-http: '^4.2'
